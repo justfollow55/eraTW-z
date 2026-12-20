@@ -1,0 +1,108 @@
+# mod-api ABI 兼容表（ADR-013 D2 闸 2 的信息面）
+#
+# 本文件是**生成产物**，禁止手改 —— 生成器：devtools/gen_abi_compat.py
+#   唯一真源 = himera-api/src/main/kotlin/com/eratw/port/modapi/ModApi.kt
+#     · 行集合 = object ModApi 的 const val VERSION（1..VERSION，逐行恒等 surface<TAB>minEngineApi）
+#     · 每行说明 = 该对象 KDoc 里「`N` = …」条目的首段（逐字截取）+ 条目行号区间
+#   重新生成：./gradlew --configure-on-demand :app:genAbiCompatTsv
+#   漂移闸：./gradlew --configure-on-demand :app:checkAbiCompatTsv（挂在 :app:check 上），
+#           app/src/test/kotlin/com/eratw/port/android/ModCompatTableGeneratedTest.kt 逐字节复核
+#           => 只 bump VERSION 不重新生成 = 必红。
+#
+# 用途：dex 装载判定面「闸 2」的输入 —— 主判据（compiledSurface <= engineApiVersion）放行之后，
+# 本表再判一次「该 surface 是否由足够新的引擎提供」（ModDexGate.kt:122-139 的 verdict；拒载句
+# COMPAT_REJECT_REASON_FORMAT 在 ModDexGate.kt:60）。闸 2 只能单向收紧：未登记 / 空表 / 有坏行 /
+# 读失败一律视为「无需额外拒绝」，永不把已放行的包再放行一次（ADR-013 D2：表不是第二真源）。
+#
+# 真资产是恒等映射（surface N 自引擎 vN 起提供）⇒ 闸 2 与主判据同结论，生产上 no-op；只有出现
+# 非恒等行（如合成表 5→99）才多拒。所以本表仍是生成产物而非人工判断面：改判定口径先改这里。
+#
+# 列格式：<surface><TAB><minEngineApi>，两句都是非负十进制整数；空行跳过；# 起始行是注释；
+# 其余不合格式的行由 ModDexGate.loadCompatTable 丢弃并计入 malformedLineCount（ModDexGate.kt:125-143）。
+#
+# 登记口径 —— 恒等映射是构造性结论，不是人工判断：
+# 版本表 KDoc 为每版写明「N = 在 v(N-1) 之上新增/变更的作者可见面」，即「surface N 这层作者面由
+# 引擎 API vN 引进、从 vN 起可用」=> minEngineApi(surface N) = N。因此生成器直接写 N<TAB>N，
+# 不引「surface N 在更早引擎可用」这类无证据的更小值。递增纪律见 ModApi.kt:27-33（只增不减；
+# 只有作者可见面新增/变更才 +1，纯内部修复不 +1）。surface 0 不登记：ModApi.kt 没有 v0 的 KDoc
+# 条目（无证据），且 compiled=0 永不满足 compiled > engine，该行永远查不到；pack-mod 允许
+# --surface 0 见 tools/modgen/src/main/kotlin/com/eratw/port/modgen/PackModMeta.kt:105，那是
+# 「取值从 0 起」的取值域定义，不是兼容信息。
+#
+# 读侧：app/src/main/kotlin/com/eratw/port/android/ModCompatTable.kt（缺资产 / 读失败 => 空表不抛），
+# 注入点：ModCodeCarrierProvider 构造参数 abi（ModAbiReadout.compat，main thread 取一次）
+#   -> ModDexLoader.load(compat = ...)。逐包不再读资产（ModCodeCarrierProvider.kt:149-155）。
+#   查表分支见 ModCompatTable.lookup / SurfaceCompatLookup（信息面，读不到不炸、不改判定）。
+#
+# surface	minEngineApi
+#
+# v1 = 首个冻结的作者面契约：全部 [ModContext] 属性（logger/runtime/entities/relationships/roster/ events/hooks/phases/jobs/interactions/actions/query/functions/storage/gameState/rng/…（ModApi.kt:42-44）
+1	1
+# v2 = 在 v1 之上追加两处作者面：per-mod 设置面（[ModContext.settings]，RT2 波 Lane D）与 跨 mod Kotlin 服务注册面（[ModContext.services]，Lane S）。两者都是**新增**：v1 编译的 mod 不读它们、照常装载；…（ModApi.kt:37-40）
+2	2
+# v3 = 新增作者面属性 [ModContext.resources]（RT2 mod 资源注入第一刀：按包只读 `mods/rt2/<packageId>.assets/` 的字节存储面，语义与边界见 [ModResourceApi]）； 其余 [ModContext] 属性与 [EraMod] 回调签名不变。…（ModApi.kt:46-48）
+3	3
+# v4 = [EventApi.trigger] 新增「mod 主动触发事件」作者面（v4 时点只允许两次 VM run 之间调用； 线程/重入/装配边界见该方法 KDoc）。既有方法签名与语义不变；按 v3 及更早编译的 mod 不调它即完全不受影响。（ModApi.kt:50-52）
+4	4
+# v5 = [HookOptions.continueOnHandlerFailure] 新增「处理器失败后撤销该槽」作者面（缺省 `true` = 与历史逐位一致）。旧 mod 不声明即维持既有行为；按 v5 编译且显式设 `false` 的 mod 要求内核 认识这个语义，故按第 2 条递增。（ModApi.kt:54-56）
+5	5
+# v6 = [EventApi.trigger] 的调用位置语义放宽：VM run 进行中调用不再是「拒绝」，而是**延迟到该 run 收尾后按 FIFO 派发**（v6 时点：两次 run 之间仍是当刻立即派发；非 VM 线程与事件派发中仍拒）。 这是作者面语义变更（v5 内核会抛 ISE 的位置 v6 受理），故 +1；…（ModApi.kt:58-61）
+6	6
+# v7 = 新增浮层图片元素作者面 [ModUiElement] / [modUiImage]（结构化元素 + 资源名引用； 只为**新增**面，既有 `UiApi.registerInteraction` 文本项语义不变）。渲染降级由宿主承担， 接线见 app 侧 `ModUiSurface`；…（ModApi.kt:63-65）
+7	7
+# v8 = [EventApi.trigger] 的拒绝面再收窄：**事件派发过程中**（事件桶处理器 / hook 处理器里）调用 不再抛 ISE，而是并入同一条延迟队列，**在本轮事件派发收尾后按 FIFO 补派**；连环触发（A 触发 B、 B 再触发 A）受每轮 64 条的链上限硬闸约束，到顶停止入队并落一条 WARN。…（ModApi.kt:67-70）
+8	8
+# v9 = `UiApi` 新增 [UiApi.registerImage] 声明面：作者把浮层图片元素**注册**进宿主浮层（v7 只给了 [ModUiElement] 元素模型，但当时没有任何作者可用的注册入口，元素只能靠测试注入）。声明期校验与 v7 元素模型同口径；未接线/未装配时渲染侧仍按 v7 的降级纪律处理。…（ModApi.kt:71-74）
+9	9
+# v10 = [StringsApi] 新增「mod 自带三语文案」作者面：[ModContext.strings] 的声明/解析入口 （`declare`/`of`/`has`/`language`），浮层标签先问作者文案、未声明回落既有技术标识。宿主侧语言码 由壳层注入（`ModRuntimeHost.language`）。…（ModApi.kt:76-79）
+10	10
+# v11 = [AudioApi] 新增「mod 自带音频」作者面：[ModContext.audio] 的 `play`/`stop`，播放汇由 壳层注入（`ModRuntimeHost.audioSink`）。…（ModApi.kt:81-84）
+11	11
+# v12 = [EraMod] 新增依赖声明作者面 [EraMod.requires]：packageId 列表，装载期按它做稳定拓扑排序， 缺依赖 / 成环 / 依赖未成功启用一律 fail-closed 拒载（原因经既有 `mod.install pkg=… active=false failure=…` 上屏）。…（ModApi.kt:86-90）
+12	12
+# v13 = 耗时归因面从「只读」扩到**读写**：[TimingApi.record] 与扩展 [com.eratw.port.modapi.measure] 让作者把自己的代码段记进与引擎四个测量点**同一张表**（同 `(packageId, scope)` 聚合、同 `count/total/max/average/last…（ModApi.kt:92-96）
+13	13
+# v14 = [EventApi] 新增事件名**只读查询**面：[EventApi.exists] 与 [EventApi.knownEventKeys]， 让作者在 `register`/`trigger` 之前就能自查「引擎认不认这个事件名」。…（ModApi.kt:98-102）
+14	14
+# v15 = ModDX 创作体感系列三面（各自带缺省实现/缺省参数，互不强制）： - [EraMod.onSettingsChanged]：玩家改本包设置并持久化成功后的热通知回调（缺省空实现； 宿主派发前经内部重注缝刷新 `context.settings`，回调里读到的已是新值）；…（ModApi.kt:104-111）
+15	15
+# v16 = [HookApi] 新增函数钩子**只读查询**面：[HookApi.registrations] 与 [HookRegistration] （ModDX2-G3），让作者在运行前后都能自查「谁在钩同一函数、什么顺序、priority 撞没撞」。…（ModApi.kt:113-118）
+16	16
+# v17 = [EraMod] 新增**存档升级回调** [EraMod.onPackageUpgrade]（ModDX2-A）：装载既有存档且本包 记账版本 ≠ 当前 manifest 版本时、在 onSaveLoaded 之后派发，…（ModApi.kt:120-123）
+17	17
+# v18 = [modDeclarations] 新增 `minApi: Int = 0` 形参（缺省 0 = 不设闸 ⇒ 既有调用点源码零改动、 产物字节逐字不变）：Kotlin 载体终于能像口上包（`pack-mod --min-api`）一样声明「最低引擎 API」，…（ModApi.kt:125-128）
+18	18
+# v19 = [ModManifest] 新增 `declarationPositions: Map<String, String> = emptyMap()` 作者面 （ModDX-3 DX3-C）：声明原文 → `文件:行号` 的可选位置表。…（ModApi.kt:130-135）
+19	19
+# v20 = [GameStateApi] 新增**受控写**作者面（ModDX4-B1）：[GameStateApi.setIntVar] / [GameStateApi.setStrVar]，…（ModApi.kt:137-144）
+20	20
+# v21 = [HookApi] 新增 hook 可挂函数键**只读查询**面（ModDX4-B3）：[HookApi.knownFunctionKeys]，…（ModApi.kt:146-153）
+21	21
+# v22 = [FunctionApi.register] / [FunctionApi.override] 返回 [Registration]（卸载撤销与覆盖 回滚）：两条写口原先返回 Unit，宿主 onDisable / shutdown / 安装失败回滚对 CALLSHARP 函数 无法撤销（卸载后仍可被调用 = 越权）。…（ModApi.kt:155-162）
+22	22
+# v23 = 冻前收口三面（互不强制，各自缺省即维持 v22 行为）： - [ModApiCapability] 能力位枚举（15 位）+ [EraMod.requiredCapabilities] 声明面 + [ModApi.ALL_CAPABILITIES] 只读全集：把「契约版本够」细分成「这些面真的接线了」，…（ModApi.kt:164-175）
+23	23
+# v24 = 宿主桥窄契约面（Wave 2D，[HeirSelectionBridge] / [HeirSelectionCapable] / [NestedDecisionDriver] / [NestedArbitrationCapable] / [OuterRoundDomainProvider]）： 让宿主（app 壳层）经…（ModApi.kt:177-180）
+24	24
+# v25 = 声明式渲染面（[ModContext.render]，详见 [com.eratw.port.modapi.render.RenderApi]）： 作者用 [com.eratw.port.render.api.RenderDecl] 声明「哪一屏的哪个片段由本包接管」，…（ModApi.kt:182-187）
+25	25
+# v26 = 口上四级回退路由面（FAMILY-READY M2 = CONTRACT-A2-KOJO-ROUTING 实现波）： [ModContext.kojoRoute]（[KojoRouteApi]：claimCharacter / claimFunctionKey / routes / knownFunctionKeys，…（ModApi.kt:189-196）
+26	26
+# v27 = 词库插排作者面（FAMILY-READY M3 作者面波）：[ModContext.lexicon]（[LexiconApi]： define / pick / entries / defineCsv，按包作用域投影 core LexiconRegistry 的「槽 → 加权池 + 防重复抽取」原语；…（ModApi.kt:198-202）
+27	27
+# v28 = 实体里程碑面（FAMILY-READY M5 实体里程碑波）：[ModContext.milestones]（[MilestoneApi]： onDaily 每日一次跨日实体遍历——引擎枚举已投射实体并隔离失败，阈值判断归 mod 策略）+ [ModApiCapability.MILESTONES] 能力位。…（ModApi.kt:204-207）
+28	28
+# v29 = hook 目标键 selector 面（HOOKGLOB1 波）：[HookDecl] 新增 [HookDecl.minMatches]（命中下限， 缺省 1）与 [HookDecl.allowEmpty]（只与 `minMatches = 0` 合法共存）两个声明字段， [HookOptions] 同名透传。…（ModApi.kt:209-216）
+29	29
+# v30 = ERB 可见物面（MOD-OWN-1 B）：manifest 里的 `#DIM ... GLOBAL` 声明（`globalDims`）从 「只进 `DeclarationRegistry` 快照」变成**装配期真声明** —— 内核在 `install` 内、`onLoad` 之前 按包序把每条声明落进 `Varia…（ModApi.kt:218-224）
+30	30
+# v31 = 切场景显式信号面（ASYNC-B2）：新增 [ModContext.sceneSignal]（[SceneSignal.notifySceneChanged]） 作者面。Mod 在确认同一局内换地图 / 换场景真正完成后显式扣一次扳机，…（ModApi.kt:226-231）
+31	31
+# v32 = 角色只读面（REQ-MODAPI-RW-MOTIVE REQ-1，P0）：新增 [ModContext.characterRead] （[CharacterReadApi]：`intOf` / `strOf` / `relationOf` / `canRead`）+ 能力位 [ModApiCapability.CHAR…（ModApi.kt:233-237）
+32	32
+# v33 = mod-api 发现面三件套（REQ-MODAPI-RW-MOTIVE 的 P2 余项）： ① [HookContext.declaredArity] / [HookContext.isOmitted] 明文化「缺省形参不进 args」 —— args 恒为调用点实参，…（ModApi.kt:245-254）
+33	33
+# v34 = Kotlin → ERB 函数调用面（REQ-MODAPI-RW-MOTIVE REQ-4）：新增 [ModContext.eraCall] （[EraCallApi]：`call(functionKey, args)`）+ 能力位 [ModApiCapability.ERA_CALL]，…（ModApi.kt:256-262）
+34	34
+# v35 = 受控写面两条（REQ-MODAPI-RW-MOTIVE 的 P1 余项）：新增 [ModContext.characterWrite] （[CharacterWriteApi]：按瞬时 charIndex 写角色整型量）+ [ModContext.arrayWrite] （[ArrayWriteApi]：按显式下标写数…（ModApi.kt:264-273）
+35	35

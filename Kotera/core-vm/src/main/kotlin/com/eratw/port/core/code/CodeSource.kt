@@ -1,0 +1,312 @@
+package com.eratw.port.core.code
+
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * 指令流的**字视图**（M6-CODE-VIEW：把「指令流必须是一整块 `IntArray`」从 VM 的取指面摘掉）。
+ *
+ * ## 为什么需要这层
+ *
+ * 全量语料 4,800,579 条指令时，`code`（16 B/条）+ `lines`（4 B/条）= 91.6 MiB 常驻，
+ * 是装载后内存里仅次于语句池/表达式池的第三块（`PoolDecomp` 实测口径）。
+ * 指令流本身是**只读、顺序取指**的：VM 每步只需要当前指令的 4 个字，
+ * 没有"随机回写"也没有"跨指令视图"。因此它可以按页放在堆外只读映射里
+ * （`.erbc` 的 `SECTION_CODE` 段本就是 4 字节小端字流，见 `ErbcFormat.ErbcSink.u32`），
+ * 由 VM 按页取指 = 堆内不再需要那 76.8 MB。
+ *
+ * ## 页契约（VM 的取指循环依赖它）
+ *
+ * * [pageWords] 必须是 [Instruction.WORDS] 的整数倍 ⇒ **一条指令的 4 个字永远不跨页**，
+ *   取指循环只在页首做一次边界比较，不需要拼半条指令。
+ * * [page] 返回的数组**只读**（调用方不得写），长度 = 本页实际字数（尾页可短）。
+ * * 页号从 0 起连续；[pageCount] 至少 1（空流也给一页，VM 不必判 null）。
+ *
+ * ## 语义等价（为什么换取指方式不改行为）
+ *
+ * 取指只是 `code[pc shl 2 + k]` 的另一种读法：同一个 [wordCount]、逐下标同一个 u32。
+ * [IntArrayCodeSource] 是**零拷贝**的——整段就是唯一一页，返回的正是原数组本体，
+ * 改造前后的 VM 取到的是同一块内存（`ProcessRuntimeTest` 的 `assertSame(program.code, ...)`
+ * 与全部 golden/L3 轨迹因此逐字不动）。[MappedCodeSource] 逐字读出同一段字节，
+ * 字节序与 `ErbcSink.u32` / `ErbcCursor.u32` 一致（小端）。
+ */
+interface CodeSource {
+    /** 指令流总字数（= 指令条数 × [Instruction.WORDS]）。 */
+    val wordCount: Int
+
+    /** 每页字数；必须是 [Instruction.WORDS] 的整数倍（见类文档的页契约）。 */
+    val pageWords: Int
+
+    /** 页数（至少 1）。 */
+    val pageCount: Int
+
+    /**
+     * 取第 [pageIndex] 页的字（下标 0 = 该页首字）。
+     *
+     * 返回数组只读；长度可为页字数，也可更短（尾页）。VM 把最近一页缓存在局部变量里，
+     * 只在跨页时再调用本方法。
+     */
+    fun page(pageIndex: Int): IntArray
+
+    /**
+     * 是否支持 [fillPage] 的**原地填充**（当前只有 [MappedCodeSource] 支持）。
+     *
+     * PERF（2026-10-27 第五批）：VM 的取指循环据此决定页的持有方式 ——
+     * 支持时**可以**用「VM 自己的常驻页缓冲 + 原地填充」，每换一页**零分配**；
+     * 不支持时沿用 [page] 返回的数组。JFR 分配采样实测 `MappedCodeSource.page` 里
+     * `IntArray(16 KiB)` 占执行循环内分配的 29.2%（45.39 MiB），而且 16 KiB
+     * 超过 ART 的大对象阈值（12 KiB）⇒ 落 LOS 的代价远不止字节数。
+     *
+     * 选「VM 独占缓冲」而不是「页数组回收池」的原因：`page()` 返回的数组会被**调用方
+     * 长期持有**（VM 的 `page` 局部变量、嵌套 VM 各自的局部变量），回收池无法证明某个
+     * 数组已经没人引用，回收就会把别人正在读的页改掉。缓冲归 VM 所有则不存在别名。
+     *
+     * **但常驻缓冲等于绕开 [page] 的页缓存**（[fillPage] 从来不看 `cacheKeys`），于是
+     * `_CALL`/`_RET` 的「调用者页 ↔ 被调页」来回切每次都重搬一整页 —— 页缓存当年正是
+     * 为这条病而建。PERF-PAGEFETCH 2026-10-30 同进程交替 A/B（真产物 + save03，
+     * `CHARA_MOVEMENT`，逐轮步数 6,000,001 全等）：**2,789.6 → 742.1 ns/instr（median 3.76×）**，
+     * 三对全部同向；6M 指令一轮要取页 **8,337,638 次**，缓存服务其中 99.97%，
+     * 退路段那侧计数器恒为 0（它根本不进缓存）。更早的 `4d0dd78f` 口径登记到 **8.3×**
+     * （BOARD「③【性能回退·非本波】」），倍率随配置漂移，方向一致。
+     * ⇒ 缺省**不要**用这条路取指；VM 侧的开关是 `eratw.perf.noCachedFetch`（见 `Vm.pageBuf`）。
+     * 要同时消掉「miss 时新建数组」与「每次跨页重搬」，得换页大小/槽数这类参数，别再回到本开关。
+     */
+    val supportsFillPage: Boolean get() = false
+
+    /**
+     * 把第 [pageIndex] 页的字写进 [dst] 的前 n 个位置，返回 n（= 本页实际字数，尾页可短）。
+     *
+     * 只在 [supportsFillPage] 为真时有意义；默认实现退化为 [page] + 拷贝。
+     * 本方法**不查也不填页缓存**（写了缓存就得发布一个不可变数组，等于回到 [page] 的分配），
+     * 所以它只服务「VM 自带一块缓冲、每跨一页重填」这一条退路。
+     */
+    fun fillPage(pageIndex: Int, dst: IntArray): Int {
+        val p = page(pageIndex)
+        p.copyInto(dst, 0, 0, p.size)
+        return p.size
+    }
+
+    /**
+     * 单个字（冷路径：反汇编、装载校验、诊断装置）。等值于 `wordAt` 语义的
+     * `code[index]`，越界抛 [IndexOutOfBoundsException]。
+     */
+    fun word(index: Int): Int {
+        require(index >= 0 && index < wordCount) { "码字下标越界($index)，共 $wordCount 字" }
+        val p = index / pageWords
+        return page(p)[index - p * pageWords]
+    }
+
+    /** 整段物化成 `IntArray`（`.erbc` 落盘 / 逐字对拍的兼容视图；运行期不用）。 */
+    fun toIntArray(): IntArray {
+        val out = IntArray(wordCount)
+        var base = 0
+        var p = 0
+        while (base < wordCount) {
+            val words = page(p)
+            val n = minOf(words.size, wordCount - base)
+            words.copyInto(out, base, 0, n)
+            base += n
+            p++
+        }
+        return out
+    }
+
+    companion object {
+        /**
+         * 默认页字数 = 2048 字 = 512 条指令（8 KiB 页 < ART 12 KiB 大对象 LOS 阈值，彻底杜绝 LOS GC 风暴，
+         * 且未命中搬运/解码成本减半；仍为 Instruction.WORDS=4 的整数倍）。
+         */
+        const val DEFAULT_PAGE_WORDS: Int = 2048
+
+        /** 驻留 `IntArray` 的零拷贝视图（当前编译/装载链的默认来源）。 */
+        fun of(words: IntArray): CodeSource = IntArrayCodeSource(words)
+
+        /**
+         * 只读映射来源：`bytes` 的 `[position, limit)` = 整段指令流（4 字节小端字流）。
+         *
+         * 装载侧只需把 `SECTION_CODE` 的映射窗口（或整份产物里该段的切片）连同一个
+         * 已校验的 [wordCount] 交进来；Program 之后不再持有堆内指令数组。
+         */
+        fun ofLittleEndian(
+            bytes: ByteBuffer,
+            wordCount: Int,
+            pageWords: Int = DEFAULT_PAGE_WORDS,
+        ): CodeSource = MappedCodeSource(bytes, wordCount, pageWords)
+    }
+}
+
+/**
+ * 堆内 `IntArray` 的**零拷贝**字视图：整段就是唯一一页（[pageWords] = 字数），
+ * 因此 VM 的页缓存只会命中，取指开销与改造前 `val code = program.code` 完全相同。
+ *
+ * 这是编译期产物（`CodeBuilder.build`）与既有 `.erbc` 装载链的默认来源；
+ * 非 4 的整数倍长度的数组（只可能出现在手工构造的测试桩里）退化成分页拷贝，
+ * 以保证「一条指令不跨页」的页契约成立。
+ */
+class IntArrayCodeSource(private val words: IntArray) : CodeSource {
+    override val wordCount: Int get() = words.size
+
+    override val pageWords: Int =
+        if (words.size >= Instruction.WORDS && words.size % Instruction.WORDS == 0) {
+            words.size
+        } else {
+            CodeSource.DEFAULT_PAGE_WORDS
+        }
+
+    /** 整段一页 ⇒ 恒 1；只有长度非 4 整数倍的桩才会分页。 */
+    override val pageCount: Int get() = if (pageWords >= words.size) 1 else (words.size + pageWords - 1) / pageWords
+
+    override fun page(pageIndex: Int): IntArray {
+        if (pageWords >= words.size) {
+            require(pageIndex == 0) { "页号越界($pageIndex)，本来源只有 1 页" }
+            return words
+        }
+        require(pageIndex >= 0 && pageIndex < pageCount) { "页号越界($pageIndex)，共 $pageCount 页" }
+        val from = pageIndex * pageWords
+        return words.copyOfRange(from, minOf(from + pageWords, words.size))
+    }
+
+    override fun word(index: Int): Int = words[index]
+
+    override fun toIntArray(): IntArray = words.copyOf()
+}
+
+/**
+ * 只读映射页来源。只缓存有限数量的解码页，已返回的页始终只读，不原地覆盖。
+ *
+ * 字节序固定小端：`.erbc` 的 u32/i32 是 `ErbcSink.u32` 逐字节小端写出的（行号 -1、
+ * `SlotAddr.NONE` 都靠补码原样落 4 字节），所以映射读必须同样小端，否则每个操作数
+ * 都是字节反序的脏值。
+ *
+ * 生命周期：映射的有效性由 [buffer] 的持有者（`MappedErbc`/`FileChannel`）决定；
+ * 本类不关闭任何通道，也不复制整段 —— 只读引用 + 逐页复制。调用方关掉通道后
+ * 映射块仍可读（JVM 映射语义），但 `buffer` 的对象本身不能提前被回收。
+ */
+class MappedCodeSource(
+    buffer: ByteBuffer,
+    override val wordCount: Int,
+    override val pageWords: Int = CodeSource.DEFAULT_PAGE_WORDS,
+) : CodeSource {
+    init {
+        require(wordCount >= 0) { "字数不能为负($wordCount)" }
+        require(pageWords > 0 && pageWords % Instruction.WORDS == 0) {
+            "页字数必须是 ${Instruction.WORDS} 的整数倍($pageWords)：否则一条指令会跨页"
+        }
+    }
+
+    /** 只读副本：绝对位置读不移动 position，与调用方的切片游标互不干扰。 */
+    private val read: ByteBuffer = buffer.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN)
+
+    /** 字流起点（= 入参 buffer 的 position，允许外层把整份产物切到该段）。 */
+    private val base: Int = read.position()
+
+    init {
+        // 字节数用 Long 比：wordCount 接近 Int.MAX/4 时 `wordCount * Instruction.WORDS`
+        // 会回绕成负数/小数，`remaining() >= 负数` 恒真，映射窗口校验直接失效，
+        // 越界读会在 page()/word() 里变成 ByteBuffer 的越界异常（丢掉"窗口不足"这个信息）。
+        // `wordCount` 来自产物 CODE 段的 u32 计数（spec: erbc-format.md §5.6 段 5：指令流），
+        // 回绕还会顺带放大 [pageCount]；按 Long 比较后即得 `wordCount ≤ remaining/4 < 2^29`
+        // ⇒ [page]/[word] 里的 `* 4` 同样不会溢出。
+        val needBytes = wordCount.toLong() * Instruction.WORDS
+        require(buffer.remaining().toLong() >= needBytes) {
+            "映射窗口不足：需要 $needBytes 字节，只有 ${buffer.remaining()}"
+        }
+    }
+
+    override val pageCount: Int get() = maxOf(1, ((wordCount.toLong() + pageWords - 1) / pageWords).toInt())
+
+    override fun page(pageIndex: Int): IntArray {
+        require(pageIndex >= 0 && pageIndex < pageCount) { "页号越界($pageIndex)，共 $pageCount 页" }
+        // 同一把锁保护键、页和缓存元数据，读取缓冲按线程隔离，避免并发 fillPage 锁竞争或游标交错。
+        synchronized(cacheLock) {
+            val set = pageIndex % sets
+            val first = set * WAYS
+            for (slot in first until first + WAYS) {
+                if (keys[slot] == pageIndex) {
+                    cacheHits++
+                    VmProfiler.current()?.page(pageIndex, true)
+                    referenced[slot] = true
+                    return cache[slot]!!
+                }
+            }
+            cacheMisses++
+            VmProfiler.current()?.page(pageIndex, false)
+            val size = minOf(pageWords, wordCount - pageIndex * pageWords)
+            val page = IntArray(size)
+            readPageInto(pageIndex, page, size)
+            if (cacheable) {
+                // Clock：只给再次命中的页第二次机会，单次顺序扫描不设置引用位。
+                var way = hands[set].toInt()
+                while (referenced[first + way]) {
+                    referenced[first + way] = false
+                    way = (way + 1) and (WAYS - 1)
+                }
+                hands[set] = ((way + 1) and (WAYS - 1)).toByte()
+                keys[first + way] = pageIndex
+                cache[first + way] = page
+            }
+            return page
+        }
+    }
+
+    /**
+     * 页缓存命中次数（PERF-PAGEFETCH 取证用）。
+     *
+     * 计数点每次**跨页**才加一次，不在每条指令的路径上；缺省取指路（VM 走 [page]）下
+     * 「未命中 ÷ 总取页」就是这条路的真实成本占比，用来回答「这一页为什么等得久」。
+     *
+     * 计数与缓存更新使用同一临界区。
+     */
+    var cacheHits: Long = 0L
+        private set
+
+    /** [cacheHits] 的未命中侧。 */
+    var cacheMisses: Long = 0L
+        private set
+
+    /**
+     * 原地填充（PERF 2026-10-27 第五批）：与 [page] 同一段读取逻辑，只是不建数组。
+     * 供 VM 用它自己的常驻页缓冲调用，见 [CodeSource.supportsFillPage]。
+     */
+    override fun fillPage(pageIndex: Int, dst: IntArray): Int {
+        require(pageIndex >= 0 && pageIndex < pageCount) { "页号越界($pageIndex)，共 $pageCount 页" }
+        val from = pageIndex.toLong() * pageWords
+        val n = minOf(pageWords.toLong(), wordCount.toLong() - from).coerceAtLeast(0L).toInt()
+        require(dst.size >= n) { "页缓冲不足：本页 $n 字，缓冲只有 ${dst.size}" }
+        readPageInto(pageIndex, dst, n)
+        return n
+    }
+
+    override val supportsFillPage: Boolean get() = true
+
+    // Thread-local duplicate keeps fillPage lock-free AND compatible with Android API 21–33 (no Java 13 IntBuffer.get(int, IntArray, int, int)).
+    private val cacheLock = Any()
+    private val words = ThreadLocal.withInitial {
+        read.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).asIntBuffer()
+    }
+
+    private fun readPageInto(pageIndex: Int, out: IntArray, n: Int) {
+        val buf = words.get()!!
+        (buf as java.nio.Buffer).position(pageIndex * pageWords)
+        buf.get(out, 0, n)
+    }
+
+    override fun word(index: Int): Int {
+        require(index >= 0 && index < wordCount) { "码字下标越界($index)，共 $wordCount 字" }
+        return read.getInt(base + index * 4)
+    }
+
+    // 预留 128 KiB 给数组头、键、引用及 Clock 元数据。自定义大页也不突破预算。
+    private val setBudget = (PAYLOAD_BYTES / (pageWords.toLong() * 4 * WAYS)).toInt()
+    private val cacheable = setBudget > 0
+    private val sets = minOf(512, setBudget, (pageCount + WAYS - 1) / WAYS).coerceAtLeast(1)
+    private val cache = arrayOfNulls<IntArray>(sets * WAYS)
+    private val keys = IntArray(cache.size) { -1 }
+    private val referenced = BooleanArray(cache.size)
+    private val hands = ByteArray(sets)
+
+    private companion object {
+        const val WAYS = 4
+        const val PAYLOAD_BYTES = 16 * 1024 * 1024 - 128 * 1024
+    }
+}

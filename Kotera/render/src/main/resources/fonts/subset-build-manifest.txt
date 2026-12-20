@@ -1,0 +1,22 @@
+# 由 build_subset.py 生成，禁手改（复现凭据，审计时三样齐才算可复现）
+source-font        : /nonexistent/work-root/eratw-画蛇添足版eratw4.980/font/Saitamaar.ttf
+source-sha256      : 19570b8605954669772f533e1a5f04b0f560c371114e33be179ea91ea9085cc9
+source-size        : 2015340
+required-manifest  : required-codepoints.txt
+required-sha256    : 0e43b8600be0ec168c70d6192b7d1ae997fdf43342537d24b40b932b0040c8d9
+required-count     : 7956
+fonttools-version  : 4.67.0
+python-version     : 3.14.8 (AMD64)
+family-name        : Saitamaar
+unitsPerEm         : 1280
+sidecar-size-px    : 16
+subset-output      : saitamaar-subset.ttf
+subset-sha256      : 76775077f95fb8de4028b0bdba0c8cd109a02775dc7c8d093449211bda94e81c
+subset-size        : 1107556
+subset-numGlyphs   : 5172
+sidecar-output     : saitamaar-advance.txt
+sidecar-sha256     : 15175151e385707026e620e3f4294eb187187b537d776013dd1476cd8e4bb152
+sidecar-rows       : 5171
+coverage-hit       : 5169
+coverage-miss      : 2787
+head-modified      : 3512211716
