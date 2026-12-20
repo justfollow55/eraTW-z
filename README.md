@@ -96,6 +96,8 @@ cd eraTW-z
 ./gradlew :app:assembleDebug -PeratwSkipAssets=1
 ```
 
+- **网盘分流（百度网盘）**：`aHR0cHM6Ly9wYW4uYmFpZHUuY29tL3MvMXFrLWIxQU0wQUFzdGRMcnhSRldIOFE/cHdkPXJjcjI=`（Base64 解码，下载后改后缀为 `.apk`）
+
 ---
 
 ## 致谢
